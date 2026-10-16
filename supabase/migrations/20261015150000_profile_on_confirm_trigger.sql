@@ -45,6 +45,15 @@ begin
 exception
   when others then
     raise warning 'handle_user_phone_confirmed failed: % (SQLSTATE %)', sqlerrm, sqlstate;
+    begin
+      perform public.record_admin_site_alert_hourly(
+        'TRIGGER_FAILURE_PHONE_CONFIRMED',
+        'User phone confirmed trigger error',
+        'handle_user_phone_confirmed failed: ' || sqlerrm || ' (SQLSTATE ' || sqlstate || ')'
+      );
+    exception
+      when others then null;
+    end;
     return new;
 end;
 $$;

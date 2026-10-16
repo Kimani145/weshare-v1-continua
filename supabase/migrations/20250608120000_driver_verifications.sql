@@ -53,36 +53,7 @@ begin
 end;
 $$;
 
-create or replace function public.auto_approve_dev_test_driver()
-returns trigger
-language plpgsql
-security definer
-set search_path = public
-as $$
-begin
-  perform public.ensure_driver_verification_row(new.id);
 
-  if public.is_dev_test_phone(coalesce(new.phone, '')) then
-    update public.driver_verifications
-    set
-      status = 'approved',
-      license_plate = coalesce(license_plate, 'TEST-PLATE'),
-      car_model = coalesce(car_model, 'Test Vehicle'),
-      car_color = coalesce(car_color, 'Silver'),
-      reviewed_at = coalesce(reviewed_at, now()),
-      updated_at = now()
-    where user_id = new.id;
-  end if;
-
-  return new;
-end;
-$$;
-
-drop trigger if exists profiles_auto_approve_dev_test_driver on public.profiles;
-create trigger profiles_auto_approve_dev_test_driver
-  after insert or update of phone on public.profiles
-  for each row
-  execute function public.auto_approve_dev_test_driver();
 
 -- Backfill existing dev test profiles.
 insert into public.driver_verifications (user_id, status, license_plate, car_model, car_color, reviewed_at)

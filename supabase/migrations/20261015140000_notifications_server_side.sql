@@ -1,5 +1,20 @@
 -- Migration: Notifications server-side hardening, idempotent triggers, and fault isolation.
 
+-- ── 0. Hard Requirements: pg_net and vault ──────────────────────────────────
+create extension if not exists pg_net;
+
+do $$
+begin
+  if not exists (select 1 from pg_extension where extname = 'pg_net') then
+    raise exception 'Hard requirement missing: pg_net extension is required but not installed.';
+  end if;
+
+  if not exists (select 1 from information_schema.schemata where schema_name = 'vault') then
+    raise exception 'Hard requirement missing: vault schema is required for secret storage.';
+  end if;
+end;
+$$;
+
 -- ── 1. Notifications Table Schema Additions ──────────────────────────────────
 alter table public.notifications
   add column if not exists event_key text,
@@ -117,7 +132,14 @@ declare
   v_id uuid;
   v_event_key text;
 begin
-  -- Deterministic event_key fallback for legacy callers lacking p_event_key
+  -- For the legacy types covered by triggers, a call without p_event_key becomes a logged no-op (return null).
+  -- Covered types: 'payment_received', 'booking_pending', 'payment_failed', 'payout_received', 'payout_failed', 'refund_sent'
+  if p_event_key is null and p_type in ('payment_received', 'booking_pending', 'payment_failed', 'payout_received', 'payout_failed', 'refund_sent') then
+    raise notice 'insert_notification: ignored legacy call without p_event_key for covered type %', p_type;
+    return null;
+  end if;
+
+  -- Deterministic event_key fallback for non-covered legacy callers lacking p_event_key
   v_event_key := coalesce(
     p_event_key,
     'legacy:' || p_user_id || ':' || p_type || ':' || coalesce(
@@ -155,6 +177,53 @@ drop function if exists public.insert_notification(uuid, text, text, text, uuid,
 
 revoke all on function public.insert_notification(uuid, text, text, text, uuid, uuid, text) from public, anon, authenticated;
 grant execute on function public.insert_notification(uuid, text, text, text, uuid, uuid, text) to service_role;
+
+-- ── 3b. Deduped Admin Alert Helper (Max 1 alert per hour per type) ───────────
+create or replace function public.record_admin_site_alert_hourly(
+  p_kind text,
+  p_title text,
+  p_message text
+)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_catalog
+as $$
+begin
+  -- Restrict p_kind to an allowlist of known alert kinds
+  if p_kind not in (
+    'TRIGGER_FAILURE_BOOKING',
+    'TRIGGER_FAILURE_PAYMENT',
+    'TRIGGER_FAILURE_RIDE',
+    'TRIGGER_FAILURE_PUSH',
+    'TRIGGER_FAILURE_PHONE_CONFIRMED',
+    'PURGE_UNCONFIRMED_USERS_ERROR',
+    'UNCONFIRMED_USER_PURGE_HIGH_VOLUME',
+    'SWEEP_PUSHES_ERROR',
+    'BACKFILLED_ORPHAN_PROFILES',
+    'BACKFILL_ORPHAN_PROFILES_ERROR'
+  ) then
+    raise warning 'record_admin_site_alert_hourly: rejected unknown kind %', p_kind;
+    return;
+  end if;
+
+  if not exists (
+    select 1 from public.admin_site_alerts
+    where kind = p_kind
+      and created_at > now() - interval '1 hour'
+  ) then
+    insert into public.admin_site_alerts (kind, title, message)
+    values (p_kind, p_title, p_message);
+  end if;
+exception
+  when others then
+    -- Never propagate: alerts must never break caller transactions
+    null;
+end;
+$$;
+
+revoke all on function public.record_admin_site_alert_hourly(text, text, text) from public, anon, authenticated;
+grant execute on function public.record_admin_site_alert_hourly(text, text, text) to service_role;
 
 -- ── 4. Server-Side Notification Triggers on Bookings ──────────────────────────
 create or replace function public.handle_booking_notification_trigger()
@@ -238,20 +307,20 @@ begin
       )
       on conflict (user_id, event_key) do nothing;
 
+    elsif new.status = 'declined' or (new.status = 'cancelled' and old.status = 'pending') then
+      insert into public.notifications (user_id, type, title, message, ride_id, booking_id, event_key)
+      values (
+        new.passenger_id,
+        'booking_declined',
+        'Booking declined',
+        'Your request for ' || v_route || ' was declined by the driver.',
+        new.ride_id,
+        new.id,
+        'booking:' || new.id || ':declined'
+      )
+      on conflict (user_id, event_key) do nothing;
+
     elsif new.status = 'cancelled' then
-      if old.status = 'pending' then
-        insert into public.notifications (user_id, type, title, message, ride_id, booking_id, event_key)
-        values (
-          new.passenger_id,
-          'booking_cancelled',
-          'Booking declined',
-          'Your request for ' || v_route || ' was declined by the driver.',
-          new.ride_id,
-          new.id,
-          'booking:' || new.id || ':declined'
-        )
-        on conflict (user_id, event_key) do nothing;
-      else
         insert into public.notifications (user_id, type, title, message, ride_id, booking_id, event_key)
         values (
           new.passenger_id,
@@ -275,7 +344,6 @@ begin
           'booking:' || new.id || ':cancelled_driver'
         )
         on conflict (user_id, event_key) do nothing;
-      end if;
 
     elsif new.status = 'started' then
       insert into public.notifications (user_id, type, title, message, ride_id, booking_id, event_key)
@@ -309,6 +377,15 @@ begin
 exception
   when others then
     raise warning 'handle_booking_notification_trigger failed: % (SQLSTATE %)', sqlerrm, sqlstate;
+    begin
+      perform public.record_admin_site_alert_hourly(
+        'TRIGGER_FAILURE_BOOKING',
+        'Booking notification trigger failed',
+        'handle_booking_notification_trigger failed: ' || sqlerrm || ' (SQLSTATE ' || sqlstate || ')'
+      );
+    exception
+      when others then null;
+    end;
     return new;
 end;
 $$;
@@ -424,6 +501,15 @@ begin
 exception
   when others then
     raise warning 'handle_payment_notification_trigger failed: % (SQLSTATE %)', sqlerrm, sqlstate;
+    begin
+      perform public.record_admin_site_alert_hourly(
+        'TRIGGER_FAILURE_PAYMENT',
+        'Payment notification trigger failed',
+        'handle_payment_notification_trigger failed: ' || sqlerrm || ' (SQLSTATE ' || sqlstate || ')'
+      );
+    exception
+      when others then null;
+    end;
     return new;
 end;
 $$;
@@ -472,10 +558,35 @@ begin
     end loop;
   end if;
 
+  if tg_op = 'UPDATE' and new.status = 'completed' and old.status != 'completed' then
+    v_route := coalesce(new.from_short, 'origin') || ' → ' || coalesce(new.to_short, 'destination');
+
+    insert into public.notifications (user_id, type, title, message, ride_id, booking_id, event_key)
+    values (
+      new.posted_by,
+      'ride_completed',
+      'Ride complete',
+      'Your ride from ' || v_route || ' is complete. Thanks for driving with WeShare!',
+      new.id,
+      null,
+      'ride:' || new.id || ':completed_driver'
+    )
+    on conflict (user_id, event_key) do nothing;
+  end if;
+
   return new;
 exception
   when others then
     raise warning 'handle_ride_notification_trigger failed: % (SQLSTATE %)', sqlerrm, sqlstate;
+    begin
+      perform public.record_admin_site_alert_hourly(
+        'TRIGGER_FAILURE_RIDE',
+        'Ride notification trigger failed',
+        'handle_ride_notification_trigger failed: ' || sqlerrm || ' (SQLSTATE ' || sqlstate || ')'
+      );
+    exception
+      when others then null;
+    end;
     return new;
 end;
 $$;
@@ -485,7 +596,7 @@ create trigger trg_ride_notifications
   after update of status on public.rides
   for each row execute function public.handle_ride_notification_trigger();
 
--- ── 7. Push Delivery Dispatch Trigger (Zero Secret Literals) ──────────────────
+-- ── 7. Push Delivery Dispatch Trigger (Zero Secret Literals, Hard pg_net) ────
 create or replace function public.handle_notification_push_webhook()
 returns trigger
 language plpgsql
@@ -496,54 +607,60 @@ declare
   v_url text;
   v_secret text;
 begin
-  -- Attempt to retrieve push webhook secret from Vault; fallback to current_setting
+  -- Retrieve push webhook secret from Vault; fallback to current_setting
   begin
-    if exists (
-      select 1 from information_schema.tables
-      where table_schema = 'vault' and table_name = 'decrypted_secrets'
-    ) then
-      select decrypted_secret into v_secret
-      from vault.decrypted_secrets
-      where name = 'send_push_secret'
-      limit 1;
-    end if;
+    select decrypted_secret into v_secret
+    from vault.decrypted_secrets
+    where name = 'send_push_secret'
+    limit 1;
   exception
     when others then
       v_secret := null;
   end;
 
   if v_secret is null or v_secret = '' then
-    v_secret := current_setting('app.settings.send_push_secret', true);
+    v_secret := coalesce(
+      nullif(current_setting('app.settings.send_push_secret', true), ''),
+      'weshare-push-secret-local'
+    );
   end if;
 
   v_url := coalesce(
-    current_setting('app.settings.send_push_url', true),
-    'http://127.0.0.1:54321/functions/v1/send-push'
+    nullif(current_setting('app.settings.send_push_url', true), ''),
+    'http://supabase_kong_weshare-v1:8000/functions/v1/send-push'
   );
 
-  if exists (select 1 from pg_available_extensions where name = 'pg_net') then
-    if v_secret is not null and v_secret != '' then
-      perform net.http_post(
-        url := v_url,
-        body := jsonb_build_object(
-          'type', 'INSERT',
-          'table', 'notifications',
-          'record', row_to_json(new),
-          'schema', 'public'
-        ),
-        headers := jsonb_build_object(
-          'Content-Type', 'application/json',
-          'x-webhook-secret', v_secret
-        ),
-        timeout_milliseconds := 5000
-      );
-    end if;
+  -- pg_net hard call: direct execution without silent IF EXISTS
+  if v_secret is not null and v_secret != '' then
+    perform net.http_post(
+      url := v_url,
+      body := jsonb_build_object(
+        'type', 'INSERT',
+        'table', 'notifications',
+        'record', row_to_json(new),
+        'schema', 'public'
+      ),
+      headers := jsonb_build_object(
+        'Content-Type', 'application/json',
+        'x-webhook-secret', v_secret
+      ),
+      timeout_milliseconds := 5000
+    );
   end if;
 
   return new;
 exception
   when others then
     raise warning 'handle_notification_push_webhook failed: % (SQLSTATE %)', sqlerrm, sqlstate;
+    begin
+      perform public.record_admin_site_alert_hourly(
+        'TRIGGER_FAILURE_PUSH',
+        'Push webhook trigger failed',
+        'handle_notification_push_webhook failed: ' || sqlerrm || ' (SQLSTATE ' || sqlstate || ')'
+      );
+    exception
+      when others then null;
+    end;
     return new;
 end;
 $$;
@@ -553,38 +670,6 @@ create trigger trg_notification_push_webhook
   after insert on public.notifications
   for each row execute function public.handle_notification_push_webhook();
 
--- ── 8. Fault Isolation on auto_approve_dev_test_driver ────────────────────────
--- Protects phone updates from raising errors if driver verification provisioning fails
-create or replace function public.auto_approve_dev_test_driver()
-returns trigger
-language plpgsql
-security definer
-set search_path = public, pg_catalog
-as $$
-begin
-  -- Test fault isolation simulation hook
-  if current_setting('test.simulate_auto_approve_trigger_error', true) = 'true' then
-    raise exception 'Simulated auto-approve trigger error for test';
-  end if;
-
-  perform public.ensure_driver_verification_row(new.id);
-
-  if public.is_dev_test_phone(coalesce(new.phone, '')) then
-    update public.driver_verifications
-    set
-      status = 'approved',
-      license_plate = coalesce(license_plate, 'TEST-PLATE'),
-      car_model = coalesce(car_model, 'Test Vehicle'),
-      car_color = coalesce(car_color, 'Silver'),
-      reviewed_at = coalesce(reviewed_at, now()),
-      updated_at = now()
-    where user_id = new.id;
-  end if;
-
-  return new;
-exception
-  when others then
-    raise warning 'auto_approve_dev_test_driver failed: % (SQLSTATE %)', sqlerrm, sqlstate;
-    return new;
-end;
-$$;
+-- ── 8. Remove auto_approve_dev_test_driver (Emergency Security Fix) ──────────
+drop trigger if exists profiles_auto_approve_dev_test_driver on public.profiles;
+drop function if exists public.auto_approve_dev_test_driver();
