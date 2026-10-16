@@ -12,7 +12,7 @@ $PSQL <<'EOF'
 begin;
 -- Cleanup previous test records if any
 delete from public.payments where deposit_id like 'syn-dep-%' or payout_id like 'syn-pay-%';
-delete from public.notifications where event_key like 'payment:%';
+delete from public.notifications where event_key like 'payment:%' or event_key like 'legacy:%';
 delete from public.payments where id in (
   'e5555555-5555-5555-5555-555555555551',
   'e5555555-5555-5555-5555-555555555552',
@@ -145,9 +145,14 @@ CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/deposit" \
 echo "Webhook HTTP status: $CODE"
 if [[ "$CODE" != "200" ]]; then echo "FAIL: expected 200, got $CODE"; exit 1; fi
 
+echo "Notification breakdown by event_key prefix (Scenario 1):"
+$PSQL -c "select split_part(event_key, ':', 1) as prefix, count(*) as count from public.notifications where event_key like 'payment:e5555555-5555-5555-5555-555555555551:%' or event_key like 'legacy:%' group by 1 order by 1;"
+
 NOTIF_COUNT=$($PSQL -c "select count(*) from public.notifications where event_key in ('payment:e5555555-5555-5555-5555-555555555551:deposit_completed_driver', 'payment:e5555555-5555-5555-5555-555555555551:deposit_completed_passenger');")
-echo "Notifications created: $NOTIF_COUNT (expected 2: exactly 1 for driver, 1 for passenger)"
-if [[ "$NOTIF_COUNT" != "2" ]]; then echo "FAIL: expected 2 notifications, got $NOTIF_COUNT"; exit 1; fi
+LEGACY_COUNT=$($PSQL -c "select count(*) from public.notifications where event_key like 'legacy:%';")
+echo "Notifications created: payment=$NOTIF_COUNT (expected 2), legacy=$LEGACY_COUNT (expected 0)"
+if [[ "$NOTIF_COUNT" != "2" ]]; then echo "FAIL: expected 2 payment notifications, got $NOTIF_COUNT"; exit 1; fi
+if [[ "$LEGACY_COUNT" != "0" ]]; then echo "FAIL: expected 0 legacy notifications, got $LEGACY_COUNT"; exit 1; fi
 
 echo ""
 echo "--- Scenario 2: Duplicate Deposit COMPLETED Callback (Idempotency) ---"
@@ -157,9 +162,14 @@ CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/deposit" \
 echo "Webhook HTTP status on replay: $CODE"
 if [[ "$CODE" != "200" ]]; then echo "FAIL: expected 200, got $CODE"; exit 1; fi
 
+echo "Notification breakdown by event_key prefix (Scenario 2):"
+$PSQL -c "select split_part(event_key, ':', 1) as prefix, count(*) as count from public.notifications where event_key like 'payment:e5555555-5555-5555-5555-555555555551:%' or event_key like 'legacy:%' group by 1 order by 1;"
+
 NOTIF_COUNT_AFTER=$($PSQL -c "select count(*) from public.notifications where event_key in ('payment:e5555555-5555-5555-5555-555555555551:deposit_completed_driver', 'payment:e5555555-5555-5555-5555-555555555551:deposit_completed_passenger');")
-echo "Notifications after duplicate callback: $NOTIF_COUNT_AFTER (expected still 2)"
-if [[ "$NOTIF_COUNT_AFTER" != "2" ]]; then echo "FAIL: duplicate notification was created!"; exit 1; fi
+LEGACY_COUNT_AFTER=$($PSQL -c "select count(*) from public.notifications where event_key like 'legacy:%';")
+echo "Notifications after duplicate callback: payment=$NOTIF_COUNT_AFTER (expected 2), legacy=$LEGACY_COUNT_AFTER (expected 0)"
+if [[ "$NOTIF_COUNT_AFTER" != "2" ]]; then echo "FAIL: duplicate payment notification was created!"; exit 1; fi
+if [[ "$LEGACY_COUNT_AFTER" != "0" ]]; then echo "FAIL: duplicate legacy notification was created!"; exit 1; fi
 
 echo ""
 echo "--- Scenario 3: Deposit FAILED ---"
@@ -169,9 +179,14 @@ CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/deposit" \
 echo "Webhook HTTP status: $CODE"
 if [[ "$CODE" != "200" ]]; then echo "FAIL: expected 200, got $CODE"; exit 1; fi
 
+echo "Notification breakdown by event_key prefix (Scenario 3):"
+$PSQL -c "select split_part(event_key, ':', 1) as prefix, count(*) as count from public.notifications where event_key like 'payment:e5555555-5555-5555-5555-555555555552:%' or event_key like 'legacy:%' group by 1 order by 1;"
+
 FAIL_NOTIF=$($PSQL -c "select count(*) from public.notifications where event_key = 'payment:e5555555-5555-5555-5555-555555555552:deposit_failed';")
-echo "Notifications for deposit failed: $FAIL_NOTIF (expected exactly 1)"
+LEGACY_COUNT_3=$($PSQL -c "select count(*) from public.notifications where event_key like 'legacy:%';")
+echo "Notifications for deposit failed: payment=$FAIL_NOTIF (expected 1), legacy=$LEGACY_COUNT_3 (expected 0)"
 if [[ "$FAIL_NOTIF" != "1" ]]; then echo "FAIL: expected 1 notification, got $FAIL_NOTIF"; exit 1; fi
+if [[ "$LEGACY_COUNT_3" != "0" ]]; then echo "FAIL: legacy notification was created in Scenario 3!"; exit 1; fi
 
 echo ""
 echo "--- Scenario 4: Payout COMPLETED ---"
@@ -181,9 +196,14 @@ CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/payout" \
 echo "Webhook HTTP status: $CODE"
 if [[ "$CODE" != "200" ]]; then echo "FAIL: expected 200, got $CODE"; exit 1; fi
 
+echo "Notification breakdown by event_key prefix (Scenario 4):"
+$PSQL -c "select split_part(event_key, ':', 1) as prefix, count(*) as count from public.notifications where event_key like 'payment:e5555555-5555-5555-5555-555555555553:%' or event_key like 'legacy:%' group by 1 order by 1;"
+
 PAY_COMPL_NOTIF=$($PSQL -c "select count(*) from public.notifications where event_key = 'payment:e5555555-5555-5555-5555-555555555553:payout_completed';")
-echo "Notifications for payout completed: $PAY_COMPL_NOTIF (expected exactly 1)"
+LEGACY_COUNT_4=$($PSQL -c "select count(*) from public.notifications where event_key like 'legacy:%';")
+echo "Notifications for payout completed: payment=$PAY_COMPL_NOTIF (expected 1), legacy=$LEGACY_COUNT_4 (expected 0)"
 if [[ "$PAY_COMPL_NOTIF" != "1" ]]; then echo "FAIL: expected 1 notification, got $PAY_COMPL_NOTIF"; exit 1; fi
+if [[ "$LEGACY_COUNT_4" != "0" ]]; then echo "FAIL: legacy notification was created in Scenario 4!"; exit 1; fi
 
 echo ""
 echo "--- Scenario 5: Payout FAILED ---"
@@ -193,9 +213,14 @@ CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/payout" \
 echo "Webhook HTTP status: $CODE"
 if [[ "$CODE" != "200" ]]; then echo "FAIL: expected 200, got $CODE"; exit 1; fi
 
+echo "Notification breakdown by event_key prefix (Scenario 5):"
+$PSQL -c "select split_part(event_key, ':', 1) as prefix, count(*) as count from public.notifications where event_key like 'payment:e5555555-5555-5555-5555-555555555554:%' or event_key like 'legacy:%' group by 1 order by 1;"
+
 PAY_FAIL_NOTIF=$($PSQL -c "select count(*) from public.notifications where event_key = 'payment:e5555555-5555-5555-5555-555555555554:payout_failed';")
-echo "Notifications for payout failed: $PAY_FAIL_NOTIF (expected exactly 1)"
+LEGACY_COUNT_5=$($PSQL -c "select count(*) from public.notifications where event_key like 'legacy:%';")
+echo "Notifications for payout failed: payment=$PAY_FAIL_NOTIF (expected 1), legacy=$LEGACY_COUNT_5 (expected 0)"
 if [[ "$PAY_FAIL_NOTIF" != "1" ]]; then echo "FAIL: expected 1 notification, got $PAY_FAIL_NOTIF"; exit 1; fi
+if [[ "$LEGACY_COUNT_5" != "0" ]]; then echo "FAIL: legacy notification was created in Scenario 5!"; exit 1; fi
 
 echo ""
 echo "--- Scenario 6: Refund ---"
@@ -205,9 +230,25 @@ CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/refund" \
 echo "Webhook HTTP status: $CODE"
 if [[ "$CODE" != "200" ]]; then echo "FAIL: expected 200, got $CODE"; exit 1; fi
 
+echo "Notification breakdown by event_key prefix (Scenario 6):"
+$PSQL -c "select split_part(event_key, ':', 1) as prefix, count(*) as count from public.notifications where event_key like 'payment:e5555555-5555-5555-5555-555555555555:%' or event_key like 'legacy:%' group by 1 order by 1;"
+
 REFUND_NOTIF=$($PSQL -c "select count(*) from public.notifications where event_key = 'payment:e5555555-5555-5555-5555-555555555555:refunded';")
-echo "Notifications for refund: $REFUND_NOTIF (expected exactly 1)"
+LEGACY_COUNT_6=$($PSQL -c "select count(*) from public.notifications where event_key like 'legacy:%';")
+echo "Notifications for refund: payment=$REFUND_NOTIF (expected 1), legacy=$LEGACY_COUNT_6 (expected 0)"
 if [[ "$REFUND_NOTIF" != "1" ]]; then echo "FAIL: expected 1 notification, got $REFUND_NOTIF"; exit 1; fi
+if [[ "$LEGACY_COUNT_6" != "0" ]]; then echo "FAIL: legacy notification was created in Scenario 6!"; exit 1; fi
+
+echo ""
+echo "Overall Notification Breakdown across all test data:"
+$PSQL -c "select split_part(event_key, ':', 1) as prefix, count(*) as total_count from public.notifications group by 1 order by 1;"
+
+COVERED_LEGACY=$($PSQL -c "select count(*) from public.notifications where event_key like 'legacy:%' and type in ('payment_received', 'booking_pending', 'payment_failed', 'payout_received', 'payout_failed', 'refund_sent');")
+echo "Legacy notifications for covered types: $COVERED_LEGACY (expected exactly 0)"
+if [[ "$COVERED_LEGACY" != "0" ]]; then
+  echo "FAIL: expected 0 legacy notifications for covered types, got $COVERED_LEGACY"
+  exit 1
+fi
 
 echo ""
 echo "ALL PAWAPAY SYNTHETIC WEBHOOK ROUND-TRIP TESTS PASSED!"

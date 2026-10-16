@@ -67,7 +67,7 @@ const DevOtpBanner =
           setDevOtp(null);
           setDevOtpLoading(true);
 
-          async function pollDevOtp() {
+          async function fetchDevOtpCode() {
             for (let i = 0; i < 20 && !cancelled; i++) {
               const { data, error } = await supabase.functions.invoke('dev-otp-peek', {
                 body: { phone },
@@ -86,7 +86,7 @@ const DevOtpBanner =
             if (!cancelled) setDevOtpLoading(false);
           }
 
-          void pollDevOtp();
+          void fetchDevOtpCode();
           return () => {
             cancelled = true;
           };
@@ -94,6 +94,7 @@ const DevOtpBanner =
 
         return (
           <Pressable
+            testID="__DEV_OTP_CANARY_MARKER__"
             onPress={() => devOtp && onSelectCode(devOtp)}
             disabled={!devOtp}
             style={[

@@ -71,14 +71,6 @@ async function notifyNewBookingRequest(
     ride.id,
     bookingId
   );
-  await createNotification(
-    passengerId,
-    'booking_pending',
-    'Booking requested',
-    `Your request for ${route} is pending driver confirmation`,
-    ride.id,
-    bookingId
-  );
 }
 
 export async function createBooking(
@@ -420,23 +412,6 @@ export async function declineBooking(bookingId: string, rideId: string): Promise
     .update({ status: 'cancelled' })
     .eq('id', bookingId);
   if (error) return error.message;
-
-  // Notify the passenger their request was declined (best-effort).
-  try {
-    const booking = await getBooking(bookingId);
-    if (booking) {
-      await createNotification(
-        booking.passengerId,
-        'booking_declined',
-        'Booking declined',
-        'Your booking request was not accepted by the driver. Try another ride on WeShare.',
-        rideId,
-        bookingId
-      );
-    }
-  } catch {
-    // Ignore notification failures.
-  }
 
   return null;
 }

@@ -167,25 +167,6 @@ export async function updateRideStatus(
     const { syncBookingsForRideStatus, listBookingsForRide } = await import('./bookings');
     const syncErr = await syncBookingsForRideStatus(rideId, 'completed');
     if (syncErr) return syncErr;
-
-    try {
-      const ride = await getRide(rideId);
-      if (ride) {
-        const bookings = await listBookingsForRide(rideId);
-        const message = `Your ride from ${ride.fromShort} to ${ride.toShort} is complete. Thanks for riding with WeShare!`;
-        const passengerIds = [
-          ...new Set(
-            bookings.filter(b => b.status === 'completed').map(b => b.passengerId)
-          ),
-        ];
-        for (const passengerId of passengerIds) {
-          await createNotification(passengerId, 'ride_completed', 'Ride complete', message, ride.id);
-        }
-        await createNotification(ride.postedByUserId, 'ride_completed', 'Ride complete', message, ride.id);
-      }
-    } catch {
-      // Ignore notification failures.
-    }
   }
 
   return null;

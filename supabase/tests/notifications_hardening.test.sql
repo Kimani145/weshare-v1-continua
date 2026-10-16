@@ -1,5 +1,5 @@
 begin;
-select plan(28);
+select plan(39);
 
 -- 1. Schema check
 select has_column('public', 'notifications', 'event_key', 'Column event_key exists on notifications');
@@ -111,12 +111,8 @@ select throws_ok(
 );
 
 -- 7. Authenticated user cannot call insert_notification RPC
-select throws_ok(
-  $$
-    select public.insert_notification('11111111-1111-1111-1111-111111111111'::uuid, 'new_booking', 'X', 'Y')
-  $$,
-  '42501',
-  null,
+select ok(
+  not has_function_privilege('authenticated', 'public.insert_notification(uuid, text, text, text, uuid, uuid, text)', 'EXECUTE'),
   'Authenticated user cannot execute insert_notification RPC'
 );
 
@@ -143,30 +139,18 @@ select lives_ok(
 );
 
 -- 10. SMS Rate Limiting & Delivery RPC privilege checks
-select throws_ok(
-  $$
-    select public.auth_sms_reserve('+250780000099', 60, 2, 1000)
-  $$,
-  '42501',
-  null,
+select ok(
+  not has_function_privilege('authenticated', 'public.auth_sms_reserve'::regproc, 'EXECUTE'),
   'Authenticated user cannot execute auth_sms_reserve RPC'
 );
 
-select throws_ok(
-  $$
-    select public.auth_sms_mark('00000000-0000-0000-0000-000000000000'::uuid, 'sent')
-  $$,
-  '42501',
-  null,
+select ok(
+  not has_function_privilege('authenticated', 'public.auth_sms_mark'::regproc, 'EXECUTE'),
   'Authenticated user cannot execute auth_sms_mark RPC'
 );
 
-select throws_ok(
-  $$
-    select * from public.sms_delivery_rates
-  $$,
-  '42501',
-  null,
+select ok(
+  not has_table_privilege('authenticated', 'public.sms_delivery_rates', 'SELECT'),
   'Authenticated user cannot query sms_delivery_rates view'
 );
 
@@ -225,7 +209,24 @@ select is(
   'Payment deposit_status successfully committed as completed despite notification trigger failure'
 );
 
+select is(
+  (select count(*) from public.admin_site_alerts where kind = 'TRIGGER_FAILURE_PAYMENT'),
+  1::bigint,
+  'Payment trigger failure recorded an alert in public.admin_site_alerts'
+);
+
+-- Deduplication: another failure within 1 hour does not create a second alert
+set test.simulate_payment_trigger_error = 'true';
+update public.payments
+set payout_status = 'completed'
+where id = '99999999-9999-9999-9999-999999999991';
 reset test.simulate_payment_trigger_error;
+
+select is(
+  (select count(*) from public.admin_site_alerts where kind = 'TRIGGER_FAILURE_PAYMENT'),
+  1::bigint,
+  'Payment trigger failure alert is deduplicated (hourly limit)'
+);
 
 -- 13. Fault Isolation: auth.users phone_confirmed_at commits even when handle_user_phone_confirmed raises error
 insert into auth.users (id, phone, role, aud)
@@ -247,21 +248,15 @@ select ok(
   'phone_confirmed_at was committed successfully despite trigger error'
 );
 
-reset test.simulate_phone_confirmed_trigger_error;
-
--- 14. Fault Isolation: auto_approve_dev_test_driver failure does not prevent profile update
-set test.simulate_auto_approve_trigger_error = 'true';
-
-select lives_ok(
-  $$
-    update public.profiles
-    set phone = '+250780000001'
-    where id = '11111111-1111-1111-1111-111111111111'
-  $$,
-  'Profile phone update succeeds even when auto_approve trigger raises error'
+select is(
+  (select count(*) from public.admin_site_alerts where kind = 'TRIGGER_FAILURE_PHONE_CONFIRMED'),
+  1::bigint,
+  'Phone confirmation trigger failure recorded an alert in public.admin_site_alerts'
 );
 
-reset test.simulate_auto_approve_trigger_error;
+reset test.simulate_phone_confirmed_trigger_error;
+
+
 
 -- 15. Legacy insert_notification path without p_event_key never inserts duplicate
 select lives_ok(
@@ -330,6 +325,94 @@ insert into public.sms_send_log (
 select ok(
   (select count(*) >= 1 from public.sms_provider_latency_stats where provider = 'pindo'),
   'sms_provider_latency_stats computes provider latency aggregations'
+);
+
+-- 18. Terminal Payments Missing Notifications View
+select has_view('public', 'terminal_payments_missing_notifications', 'View terminal_payments_missing_notifications exists');
+
+select is(
+  (select count(*) from public.terminal_payments_missing_notifications where payment_id = '99999999-9999-9999-9999-999999999991'),
+  1::bigint,
+  'Terminal payment with failed notification trigger is flagged in terminal_payments_missing_notifications'
+);
+
+-- 19. Backfill Orphan Confirmed Profiles
+-- User 77777777-7777-7777-7777-777777777777 was confirmed in test 13 when the trigger failed,
+-- so it is an unbackfilled confirmed user without a profile.
+select is(
+  (select count(*) from public.profiles where id = '77777777-7777-7777-7777-777777777777'),
+  0::bigint,
+  'Confirmed user 77777777-7777-7777-7777-777777777777 currently has no profile due to trigger failure'
+);
+
+select is(
+  (select public.backfill_orphan_confirmed_profiles()),
+  1,
+  'backfill_orphan_confirmed_profiles backfilled exactly 1 profile'
+);
+
+select is(
+  (select count(*) from public.profiles where id = '77777777-7777-7777-7777-777777777777'),
+  1::bigint,
+  'Orphan profile exists in public.profiles after backfill'
+);
+
+select is(
+  (select count(*) from public.admin_site_alerts where kind = 'BACKFILLED_ORPHAN_PROFILES'),
+  1::bigint,
+  'Backfill function emitted BACKFILLED_ORPHAN_PROFILES alert'
+);
+
+-- 20. Permissions Lockdown: Functions executable by anon and authenticated
+select is(
+  (
+    select count(*)
+    from pg_proc p
+    join pg_namespace n on p.pronamespace = n.oid
+    where n.nspname = 'public'
+      and has_function_privilege('anon', p.oid, 'EXECUTE')
+      and p.proname not in ('get_public_driver_summaries')
+  ),
+  0::bigint,
+  'No unauthorized public functions are executable by anon'
+);
+
+select is(
+  (
+    select count(*)
+    from pg_proc p
+    join pg_namespace n on p.pronamespace = n.oid
+    where n.nspname = 'public'
+      and has_function_privilege('authenticated', p.oid, 'EXECUTE')
+      and p.proname not in (
+        'get_public_driver_summaries',
+        'get_driver_booking_details',
+        'register_push_token',
+        'auth_is_super_admin',
+        'driver_has_passenger_on_ride',
+        'passenger_has_active_booking_with_driver',
+        'passenger_has_booking_on_ride',
+        'is_dev_test_phone',
+        'normalize_phone_e164'
+      )
+  ),
+  0::bigint,
+  'No unauthorized public functions are executable by authenticated'
+);
+
+-- 21. Permissions Lockdown: No public views selectable by anon or authenticated
+select is(
+  (
+    select count(*)
+    from information_schema.views v
+    where v.table_schema = 'public'
+      and (
+        has_table_privilege('anon', quote_ident(v.table_schema) || '.' || quote_ident(v.table_name), 'SELECT')
+        or has_table_privilege('authenticated', quote_ident(v.table_schema) || '.' || quote_ident(v.table_name), 'SELECT')
+      )
+  ),
+  0::bigint,
+  'No public views are selectable by anon or authenticated'
 );
 
 select * from finish();

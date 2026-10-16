@@ -167,7 +167,16 @@ export async function handleSendPush(req: Request): Promise<Response> {
       data: pushData,
     }));
 
-    const pushRes = await fetch("https://exp.host/--/api/v2/push/send", {
+    let expoPushUrl = Deno.env.get("EXPO_PUSH_URL");
+    if (!expoPushUrl) {
+      try {
+        const mod = await import("./mock_expo_url.ts");
+        if (mod?.MOCK_EXPO_URL) expoPushUrl = mod.MOCK_EXPO_URL;
+      } catch (_) {}
+    }
+    expoPushUrl = expoPushUrl || "https://exp.host/--/api/v2/push/send";
+    console.log("SEND-PUSH: using expoPushUrl =", expoPushUrl);
+    const pushRes = await fetch(expoPushUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

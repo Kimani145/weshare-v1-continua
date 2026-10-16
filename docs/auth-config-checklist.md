@@ -50,6 +50,9 @@ Configure via Supabase CLI (`supabase secrets set KEY=VALUE`) or Dashboard → *
 
 ## 3. Database Migrations & Extensions
 
+> [!IMPORTANT]
+> **Prerequisites:** Ensure the extensions `pg_net`, `pg_cron`, and `vault` are enabled in Supabase Dashboard (**Database** → **Extensions**) before executing `supabase db push`. Migration scripts fail immediately if these extensions are missing.
+
 Apply all migrations sequentially (`supabase db push` or CI/CD migration runner):
 - [ ] `20250601000000_baseline.sql`: Core tables (`profiles`, `rides`, `bookings`, `payments`, `notifications`).
 - [ ] `20251014120000_contain_dev_otp_display.sql`: Restricts `dev_otp_display` to service role only.
